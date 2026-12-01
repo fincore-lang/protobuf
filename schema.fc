@@ -5,7 +5,7 @@
 //   const ExtTrace = protobuf.Extension(schema, "Order", "trace_id")
 //
 // Zero external `protoc`, zero generated `.pb.fc` files, 100% static type safety!
-package protobuf
+package protobuf pure
 
 // ExtDesc describes a proto2 extension field (typically computed at comptime via `Extension(...)`).
 type ExtDesc struct {

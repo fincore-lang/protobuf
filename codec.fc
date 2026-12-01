@@ -1,6 +1,6 @@
 // Zero-reflection, zero-GC, Layer-2 total Protobuf v2/v3 Encode, Decode, Presence,
 // and Proto2 Extensions API over comptime-synthesized or hand-tagged FinCore structs.
-package protobuf
+package protobuf pure
 
 import (
 	"std/core"

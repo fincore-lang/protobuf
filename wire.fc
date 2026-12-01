@@ -1,6 +1,6 @@
 // Layer-2 total (!Div), zero-allocation Protocol Buffers binary wire encoder/decoder.
 // Shared identically by proto2, proto3, and Protobuf Editions.
-package protobuf
+package protobuf pure
 
 const (
 	WireVarint     u8 = 0
