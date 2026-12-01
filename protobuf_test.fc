@@ -105,3 +105,31 @@ func TestProto3ComptimeSynthesisAndPackedDecode(t *testing.T) {
 	t.AssertEqUint(u64(decPacked.values_len), 3, "packed repeated decoded 3 items")
 	t.Assert(decPacked.values[0] == 1 && decPacked.values[1] == 2 && decPacked.values[2] == 3, "packed values match")
 }
+
+const commentedProto = `
+/* Multi-line block comment
+   with fake message Foo { int32 nope = 99; } */
+syntax = "proto3";
+option go_package = "example.com/\"quoted\"/pkg";
+message Note {
+	/* inline comment */ uint64 id = 1;
+	string title = 2; // trailing comment
+}
+`
+
+type CommentedNote = El(Message(commentedProto, "Note"))
+
+func TestBlockCommentsAndEscapedStringsInSchema(t *testing.T) {
+	var orig CommentedNote
+	orig.id = 55
+	copy(orig.title[:], strBytes("hello"))
+
+	var wire [128]byte
+	n, err := Encode[CommentedNote](&orig, wire[:])
+	t.Assert(err == nil && n > 0, "Encode CommentedNote succeeds")
+
+	var dec CommentedNote
+	t.Assert(Decode[CommentedNote](wire[:n], &dec) == nil, "Decode CommentedNote succeeds")
+	t.AssertEqUint(dec.id, 55, "id round-tripped from block-commented schema")
+	t.AssertEqStr(core.ByteArrayTrimNul(dec.title[:]), "hello", "title round-tripped")
+}

@@ -30,22 +30,26 @@ func ctIsIdent(c byte) bool {
 func ctSkipWS(s string, pos usize) usize {
 	n := len(s)
 	p := pos
-	for step := usize(0); step < n; step++ {
-		if p >= n {
-			break
-		}
+	for p < n {
 		if ctIsSpace(s[p]) {
 			p++
 			continue
 		}
 		if s[p] == '/' && p+1 < n && s[p+1] == '/' {
 			p += 2
-			for s2 := usize(0); s2 < n; s2++ {
-				if p < n && s[p] != '\n' {
-					p++
-				} else {
+			for p < n && s[p] != '\n' {
+				p++
+			}
+			continue
+		}
+		if s[p] == '/' && p+1 < n && s[p+1] == '*' {
+			p += 2
+			for p < n {
+				if s[p] == '*' && p+1 < n && s[p+1] == '/' {
+					p += 2
 					break
 				}
+				p++
 			}
 			continue
 		}
@@ -63,12 +67,12 @@ func ctNextTok(s string, pos usize) ctTok {
 	if s[p] == '"' {
 		st := p
 		p++
-		for step := usize(0); step < n; step++ {
-			if p < n && s[p] != '"' {
-				p++
-			} else {
-				break
+		for p < n && s[p] != '"' {
+			if s[p] == '\\' && p+1 < n {
+				p += 2
+				continue
 			}
+			p++
 		}
 		if p < n && s[p] == '"' {
 			p++
@@ -77,12 +81,8 @@ func ctNextTok(s string, pos usize) ctTok {
 	}
 	if ctIsIdent(s[p]) {
 		st := p
-		for step := usize(0); step < n; step++ {
-			if p < n && ctIsIdent(s[p]) {
-				p++
-			} else {
-				break
-			}
+		for p < n && ctIsIdent(s[p]) {
+			p++
 		}
 		return ctTok{Lo: st, Hi: p, Next: p}
 	}
