@@ -1,0 +1,17 @@
+syntax = "proto2";
+
+message Order {
+  required uint64 id = 1;
+  optional string symbol = 2;
+  optional sint64 delta = 3;
+  optional fixed32 crc = 4;
+  optional bool active = 5;
+  repeated uint32 tags = 6;
+  extensions 100 to 199;
+}
+
+extend Order {
+  optional string trace_id = 100;
+  optional sint64 priority = 101;
+  optional fixed64 shard_key = 102;
+}

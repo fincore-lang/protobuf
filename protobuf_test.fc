@@ -1,0 +1,107 @@
+package protobuf
+
+import (
+	"std/core"
+	"std/testing"
+)
+
+// Synthesize FinCore types directly from `.proto` files at compile time — ZERO protoc, ZERO .pb.fc!
+const orderV2Proto = embed("testdata/order_v2.proto")
+const eventV3Proto = embed("testdata/event_v3.proto")
+
+type OrderV2 = El(Message(orderV2Proto, "Order"))
+type EventV3 = El(Message(eventV3Proto, "Event"))
+
+const ExtTraceID = Extension(orderV2Proto, "Order", "trace_id")
+const ExtPriority = Extension(orderV2Proto, "Order", "priority")
+const ExtShardKey = Extension(orderV2Proto, "Order", "shard_key")
+
+func TestProto2ComptimeSynthesisAndExtensions(t *testing.T) {
+	t.AssertEqUint(u64(ExtTraceID.FieldNum), 100, "comptime proto2 extension trace_id == 100")
+	t.AssertEqUint(u64(ExtPriority.FieldNum), 101, "comptime proto2 extension priority == 101")
+	t.Assert(ExtPriority.WireCodec == CodecZigZag, "comptime proto2 extension priority uses ZigZag")
+	t.AssertEqUint(u64(ExtShardKey.FieldNum), 102, "comptime proto2 extension shard_key == 102")
+	t.Assert(ExtShardKey.WireCodec == CodecFixed64, "comptime proto2 extension shard_key uses fixed64")
+
+	var orig OrderV2
+	orig.id = 1001
+	copy(orig.symbol[:], strBytes("BTC-EUR"))
+	orig.delta = -450
+	orig.crc = 0xDEADBEEF
+	orig.active = false
+	MarkFieldPresent[OrderV2](&orig, 5) // explicit proto2 presence for false!
+	orig.tags[0] = 7
+	orig.tags[1] = 42
+	orig.tags[2] = 99
+	orig.tags_len = 3
+
+	// Attach proto2 extensions (fields 100, 101, 102)
+	t.Assert(SetExtBytes[OrderV2](&orig, ExtTraceID, strView("tr-9f8e7d")) == nil, "SetExtBytes trace_id")
+	t.Assert(SetExtI64[OrderV2](&orig, ExtPriority, -12) == nil, "SetExtI64 priority")
+	t.Assert(SetExtU64[OrderV2](&orig, ExtShardKey, 0x1122334455667788) == nil, "SetExtU64 shard_key")
+
+	var wire [1024]byte
+	n, eerr := Encode[OrderV2](&orig, wire[:])
+	t.Assert(eerr == nil && n > 0, "Encode OrderV2 with extensions succeeds")
+
+	var dec OrderV2
+	derr := Decode[OrderV2](wire[:n], &dec)
+	t.Assert(derr == nil, "Decode OrderV2 succeeds")
+	t.AssertEqUint(dec.id, 1001, "id matches")
+	t.AssertEqStr(core.ByteArrayTrimNul(dec.symbol[:]), "BTC-EUR", "symbol matches")
+	t.Assert(dec.delta == -450, "ZigZag sint64 delta matches")
+	t.AssertEqUint(u64(dec.crc), 0xDEADBEEF, "fixed32 crc matches")
+	t.Assert(HasField[OrderV2](&dec, 5) && !dec.active, "proto2 explicit presence for false preserved")
+	t.AssertEqUint(u64(dec.tags_len), 3, "repeated tags_len matches")
+	t.Assert(dec.tags[0] == 7 && dec.tags[1] == 42 && dec.tags[2] == 99, "repeated tags elements match")
+
+	// Read back proto2 extensions after wire round-trip
+	t.Assert(HasExt[OrderV2](&dec, ExtTraceID), "HasExt trace_id true")
+	var traceBuf [64]byte
+	tn, tok := GetExtBytes[OrderV2](&dec, ExtTraceID, traceBuf[:])
+	t.Assert(tok, "GetExtBytes trace_id found")
+	t.AssertEqStr(traceBuf[:tn], "tr-9f8e7d", "trace_id extension value matches")
+
+	prio, pok := GetExtI64[OrderV2](&dec, ExtPriority)
+	t.Assert(pok && prio == -12, "signed ZigZag priority extension matches")
+
+	shard, sok := GetExtU64[OrderV2](&dec, ExtShardKey)
+	t.Assert(sok && shard == 0x1122334455667788, "fixed64 shard_key extension matches")
+}
+
+func TestProto3ComptimeSynthesisAndPackedDecode(t *testing.T) {
+	var ev EventV3
+	ev.seq = 777
+	copy(ev.topic[:], strBytes("orders.created"))
+	ev.offset = -33
+	ev.retry = true
+	ev.values[0] = -10
+	ev.values[1] = 20
+	ev.values_len = 2
+
+	var wire [512]byte
+	n, err := Encode[EventV3](&ev, wire[:])
+	t.Assert(err == nil && n > 0, "Encode EventV3 succeeds")
+
+	var dec EventV3
+	t.Assert(Decode[EventV3](wire[:n], &dec) == nil, "Decode EventV3 succeeds")
+	t.AssertEqUint(dec.seq, 777, "seq matches")
+	t.AssertEqStr(core.ByteArrayTrimNul(dec.topic[:]), "orders.created", "topic matches")
+	t.Assert(dec.offset == -33, "ZigZag sint32 offset matches")
+	t.Assert(HasField[EventV3](&dec, 4) && dec.retry, "proto3 optional bool present")
+	t.AssertEqUint(u64(dec.values_len), 2, "repeated values_len matches")
+	t.Assert(dec.values[0] == -10 && dec.values[1] == 20, "repeated int64 values match")
+
+	// Also verify packed repeated wire format decoding (field 5, WireBytes, varints 1, 2, 3)
+	var packedWire [32]byte
+	var p usize = 0
+	p, _ = AppendTag(packedWire[:], p, 5, WireBytes)
+	p, _ = AppendVarint(packedWire[:], p, 3)
+	p, _ = AppendVarint(packedWire[:], p, 1)
+	p, _ = AppendVarint(packedWire[:], p, 2)
+	p, _ = AppendVarint(packedWire[:], p, 3)
+	var decPacked EventV3
+	t.Assert(Decode[EventV3](packedWire[:p], &decPacked) == nil, "Decode packed repeated succeeds")
+	t.AssertEqUint(u64(decPacked.values_len), 3, "packed repeated decoded 3 items")
+	t.Assert(decPacked.values[0] == 1 && decPacked.values[1] == 2 && decPacked.values[2] == 3, "packed values match")
+}

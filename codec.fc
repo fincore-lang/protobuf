@@ -1,0 +1,710 @@
+// Zero-reflection, zero-GC, Layer-2 total Protobuf v2/v3 Encode, Decode, Presence,
+// and Proto2 Extensions API over comptime-synthesized or hand-tagged FinCore structs.
+package protobuf
+
+import (
+	"std/core"
+	"std/strings"
+)
+
+type pbFieldMeta struct {
+	fieldNum u32
+	codec    u8
+	isOpt    bool
+	isRep    bool
+	isHas    bool
+	isExt    bool
+	isExtLen bool
+	lenFor   u32
+	valid    bool
+}
+
+func parsePBTag(raw const []byte) pbFieldMeta {
+	var m pbFieldMeta
+	if len(raw) == 0 {
+		return m
+	}
+	if strings.EqualStr(raw, "_has") {
+		m.isHas = true
+		return m
+	}
+	if strings.EqualStr(raw, "_ext") {
+		m.isExt = true
+		return m
+	}
+	if strings.EqualStr(raw, "_extlen") {
+		m.isExtLen = true
+		return m
+	}
+	if len(raw) > 5 && strings.EqualStr(raw[:5], "_len:") {
+		if v, ok := strings.ParseUint(raw[5:]); ok {
+			m.lenFor = u32(v)
+		}
+		return m
+	}
+	// Format: "<num>[,<codec>[,opt|rep]]"
+	part0 := raw
+	rest := raw[:0]
+	if c1, ok1 := strings.IndexByte(raw, ','); ok1 {
+		part0 = raw[:c1]
+		rest = raw[c1+1:]
+	}
+	num, okN := strings.ParseUint(part0)
+	if !okN || num == 0 {
+		return m
+	}
+	m.fieldNum = u32(num)
+	m.valid = true
+	if len(rest) > 0 {
+		part1 := rest
+		rest2 := rest[:0]
+		if c2, ok2 := strings.IndexByte(rest, ','); ok2 {
+			part1 = rest[:c2]
+			rest2 = rest[c2+1:]
+		}
+		if strings.EqualStr(part1, "sint") {
+			m.codec = CodecZigZag
+		} else if strings.EqualStr(part1, "fixed32") {
+			m.codec = CodecFixed32
+		} else if strings.EqualStr(part1, "fixed64") {
+			m.codec = CodecFixed64
+		} else if strings.EqualStr(part1, "bytes") {
+			m.codec = CodecBytes
+		} else if strings.EqualStr(part1, "opt") {
+			m.isOpt = true
+		} else if strings.EqualStr(part1, "rep") {
+			m.isRep = true
+		}
+		if strings.ContainsStr(rest2, "opt") {
+			m.isOpt = true
+		}
+		if strings.ContainsStr(rest2, "rep") {
+			m.isRep = true
+		}
+	}
+	return m
+}
+
+func findSpecialFields[T any](p const *T) (usize, bool, usize, bool, usize, bool) {
+	nf := fieldCount(p)
+	var hasIdx usize = 0
+	var gotHas bool = false
+	var extIdx usize = 0
+	var gotExt bool = false
+	var extLenIdx usize = 0
+	var gotExtLen bool = false
+	for i := usize(0); i < nf; i++ {
+		if tv, ok := core.TagGet(fieldTag(p, i), "pb"); ok {
+			pm := parsePBTag(tv)
+			if pm.isHas {
+				hasIdx = i
+				gotHas = true
+			} else if pm.isExt {
+				extIdx = i
+				gotExt = true
+			} else if pm.isExtLen {
+				extLenIdx = i
+				gotExtLen = true
+			}
+		}
+	}
+	return hasIdx, gotHas, extIdx, gotExt, extLenIdx, gotExtLen
+}
+
+func findRepLenField[T any](p const *T, fnum u32) (usize, bool) {
+	nf := fieldCount(p)
+	for i := usize(0); i < nf; i++ {
+		if tv, ok := core.TagGet(fieldTag(p, i), "pb"); ok {
+			pm := parsePBTag(tv)
+			if pm.lenFor == fnum {
+				return i, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// HasField checks whether proto2/proto3 explicit-presence field `fieldNum` was set/decoded.
+func HasField[T any](msg const *T, fieldNum u32) bool {
+	hasIdx, gotHas, _, _, _, _ := findSpecialFields[T](msg)
+	if !gotHas || fieldNum == 0 || fieldNum >= 64 {
+		return false
+	}
+	bits := fieldGetU64(msg, hasIdx)
+	return (bits & (u64(1) << u64(fieldNum))) != 0
+}
+
+// MarkFieldPresent explicitly sets the presence bit for `fieldNum` (useful for proto2 optional 0/false values).
+func MarkFieldPresent[T any](msg *T, fieldNum u32) {
+	hasIdx, gotHas, _, _, _, _ := findSpecialFields[T](msg)
+	if !gotHas || fieldNum == 0 || fieldNum >= 64 {
+		return
+	}
+	bits := fieldGetU64(msg, hasIdx)
+	fieldSetU64(msg, hasIdx, bits|(u64(1)<<u64(fieldNum)))
+}
+
+func encodeScalar(dst []byte, pos usize, fnum u32, codec u8, k u8, uval u64, ival i64) (usize, bool) {
+	if codec == CodecZigZag {
+		p1, ok1 := AppendTag(dst, pos, fnum, WireVarint)
+		if !ok1 {
+			return p1, false
+		}
+		if k == core.KindI32 {
+			return AppendVarint(dst, p1, u64(ZigZagEncode32(i32(ival))))
+		}
+		return AppendVarint(dst, p1, ZigZagEncode64(ival))
+	}
+	if codec == CodecFixed32 {
+		p1, ok1 := AppendTag(dst, pos, fnum, WireFixed32)
+		if !ok1 {
+			return p1, false
+		}
+		return AppendFixed32(dst, p1, u32(uval))
+	}
+	if codec == CodecFixed64 {
+		p1, ok1 := AppendTag(dst, pos, fnum, WireFixed64)
+		if !ok1 {
+			return p1, false
+		}
+		return AppendFixed64(dst, p1, uval)
+	}
+	p1, ok1 := AppendTag(dst, pos, fnum, WireVarint)
+	if !ok1 {
+		return p1, false
+	}
+	if core.IsSignedKind(k) {
+		return AppendVarint(dst, p1, u64(ival))
+	}
+	return AppendVarint(dst, p1, uval)
+}
+
+// Encode serializes `msg` into `dst` (including preserved unknown fields and proto2 extensions).
+func Encode[T any](msg const *T, dst []byte) (usize, error) {
+	pos := usize(0)
+	nf := fieldCount(msg)
+	hasIdx, gotHas, extIdx, gotExt, extLenIdx, gotExtLen := findSpecialFields[T](msg)
+	var hasBits u64 = 0
+	if gotHas {
+		hasBits = fieldGetU64(msg, hasIdx)
+	}
+
+	var strTmp [512]byte
+	for i := usize(0); i < nf; i++ {
+		tv, hasTag := core.TagGet(fieldTag(msg, i), "pb")
+		if !hasTag {
+			continue
+		}
+		pm := parsePBTag(tv)
+		if !pm.valid {
+			continue
+		}
+		k := fieldKind(msg, i)
+		explicitSet := gotHas && pm.fieldNum < 64 && ((hasBits & (u64(1) << u64(pm.fieldNum))) != 0)
+
+		if pm.isRep && k == core.KindArray {
+			ek := fieldElemKind(msg, i)
+			al := fieldLen(msg, i)
+			cnt := al
+			if lenIdx, hasLen := findRepLenField[T](msg, pm.fieldNum); hasLen {
+				c := usize(fieldGetU64(msg, lenIdx))
+				if c < cnt {
+					cnt = c
+				}
+			}
+			for j := usize(0); j < cnt; j++ {
+				ev := fieldGetElemU64(msg, i, j)
+				np, ok := encodeScalar(dst, pos, pm.fieldNum, pm.codec, ek, ev, i64(ev))
+				if !ok {
+					return pos, ErrArenaFull
+				}
+				pos = np
+			}
+			continue
+		}
+
+		if k == core.KindBool {
+			bv := fieldGetBool(msg, i)
+			if !bv && !explicitSet {
+				continue
+			}
+			var uv u64 = 0
+			if bv {
+				uv = 1
+			}
+			np, ok := encodeScalar(dst, pos, pm.fieldNum, pm.codec, k, uv, i64(uv))
+			if !ok {
+				return pos, ErrArenaFull
+			}
+			pos = np
+		} else if core.IsSignedKind(k) {
+			iv := fieldGetI64(msg, i)
+			if iv == 0 && !explicitSet {
+				continue
+			}
+			np, ok := encodeScalar(dst, pos, pm.fieldNum, pm.codec, k, u64(iv), iv)
+			if !ok {
+				return pos, ErrArenaFull
+			}
+			pos = np
+		} else if core.IsUnsignedKind(k) || k == core.KindF32 || k == core.KindF64 {
+			uv := fieldGetU64(msg, i)
+			if uv == 0 && !explicitSet {
+				continue
+			}
+			np, ok := encodeScalar(dst, pos, pm.fieldNum, pm.codec, k, uv, i64(uv))
+			if !ok {
+				return pos, ErrArenaFull
+			}
+			pos = np
+		} else if core.IsBytesKind(k) {
+			sn := fieldReadBytes(msg, i, strTmp[:])
+			if sn == 0 && !explicitSet {
+				continue
+			}
+			np, ok := AppendBytesField(dst, pos, pm.fieldNum, strTmp[:sn])
+			if !ok {
+				return pos, ErrArenaFull
+			}
+			pos = np
+		}
+	}
+
+	// Re-emit preserved proto2 extensions and unknown fields
+	if gotExt && gotExtLen {
+		elen := usize(fieldGetU64(msg, extLenIdx))
+		if elen > 0 {
+			if pos+elen > len(dst) {
+				return pos, ErrArenaFull
+			}
+			for j := usize(0); j < elen; j++ {
+				dst[pos+j] = byte(fieldGetElemU64(msg, extIdx, j))
+			}
+			pos += elen
+		}
+	}
+	return pos, nil
+}
+
+func appendRawExtBytes[T any](dst *T, extIdx usize, extLenIdx usize, raw const []byte) bool {
+	capLen := fieldLen(dst, extIdx)
+	cur := usize(fieldGetU64(dst, extLenIdx))
+	if cur+len(raw) > capLen {
+		return false
+	}
+	for i := usize(0); i < len(raw); i++ {
+		fieldSetElemU64(dst, extIdx, cur+i, u64(raw[i]))
+	}
+	fieldSetU64(dst, extLenIdx, u64(cur+len(raw)))
+	return true
+}
+
+func decodeScalarVal(src const []byte, pos usize, wt u8, codec u8, k u8) (u64, i64, usize, bool) {
+	if wt == WireVarint {
+		v, np, ok := ConsumeVarint(src, pos)
+		if !ok {
+			return 0, 0, np, false
+		}
+		if codec == CodecZigZag {
+			if k == core.KindI32 {
+				iv := i64(ZigZagDecode32(u32(v)))
+				return u64(iv), iv, np, true
+			}
+			iv := ZigZagDecode64(v)
+			return u64(iv), iv, np, true
+		}
+		return v, i64(v), np, true
+	}
+	if wt == WireFixed32 {
+		v, np, ok := ConsumeFixed32(src, pos)
+		return u64(v), i64(i32(v)), np, ok
+	}
+	if wt == WireFixed64 {
+		v, np, ok := ConsumeFixed64(src, pos)
+		return v, i64(v), np, ok
+	}
+	return 0, 0, pos, false
+}
+
+// Decode parses binary Protobuf v2/v3 wire bytes into `dst`, populating presence bits
+// and preserving unknown fields & proto2 extensions in `_extBuf`.
+func Decode[T any](src const []byte, dst *T) error {
+	nf := fieldCount(dst)
+	hasIdx, gotHas, extIdx, gotExt, extLenIdx, gotExtLen := findSpecialFields[T](dst)
+	var hasBits u64 = 0
+	if gotHas {
+		hasBits = fieldGetU64(dst, hasIdx)
+	}
+
+	pos := usize(0)
+	n := len(src)
+	for step := usize(0); step < n+1; step++ {
+		if pos >= n {
+			break
+		}
+		fieldStart := pos
+		fnum, wt, p1, okT := ConsumeTag(src, pos)
+		if !okT {
+			return ErrParse
+		}
+
+		matched := false
+		for i := usize(0); i < nf; i++ {
+			tv, hasTag := core.TagGet(fieldTag(dst, i), "pb")
+			if !hasTag {
+				continue
+			}
+			pm := parsePBTag(tv)
+			if !pm.valid || pm.fieldNum != fnum {
+				continue
+			}
+			matched = true
+			k := fieldKind(dst, i)
+
+			if pm.isRep && k == core.KindArray {
+				ek := fieldElemKind(dst, i)
+				al := fieldLen(dst, i)
+				lenIdx, hasLen := findRepLenField[T](dst, fnum)
+				var curCnt usize = 0
+				if hasLen {
+					curCnt = usize(fieldGetU64(dst, lenIdx))
+				}
+				if wt == WireBytes {
+					// Packed repeated!
+					packed, p2, okP := ConsumeBytes(src, p1)
+					if !okP {
+						return ErrParse
+					}
+					elemWT := WireVarint
+					if pm.codec == CodecFixed32 {
+						elemWT = WireFixed32
+					} else if pm.codec == CodecFixed64 {
+						elemWT = WireFixed64
+					}
+					pp := usize(0)
+					for pstep := usize(0); pstep < len(packed)+1; pstep++ {
+						if pp >= len(packed) {
+							break
+						}
+						uv, iv, pp2, okE := decodeScalarVal(packed, pp, elemWT, pm.codec, ek)
+						if !okE {
+							return ErrParse
+						}
+						if curCnt < al {
+							if core.IsSignedKind(ek) {
+								fieldSetElemU64(dst, i, curCnt, u64(iv))
+							} else {
+								fieldSetElemU64(dst, i, curCnt, uv)
+							}
+							curCnt++
+						}
+						pp = pp2
+					}
+					pos = p2
+				} else {
+					// Unpacked repeated!
+					uv, iv, p2, okE := decodeScalarVal(src, p1, wt, pm.codec, ek)
+					if !okE {
+						return ErrParse
+					}
+					if curCnt < al {
+						if core.IsSignedKind(ek) {
+							fieldSetElemU64(dst, i, curCnt, u64(iv))
+						} else {
+							fieldSetElemU64(dst, i, curCnt, uv)
+						}
+						curCnt++
+					}
+					pos = p2
+				}
+				if hasLen {
+					fieldSetU64(dst, lenIdx, u64(curCnt))
+				}
+				break
+			}
+
+			if core.IsBytesKind(k) {
+				if wt != WireBytes {
+					return ErrParse
+				}
+				valB, p2, okB := ConsumeBytes(src, p1)
+				if !okB {
+					return ErrParse
+				}
+				fieldWriteBytes(dst, i, valB)
+				pos = p2
+			} else {
+				uv, iv, p2, okS := decodeScalarVal(src, p1, wt, pm.codec, k)
+				if !okS {
+					return ErrParse
+				}
+				if k == core.KindBool {
+					fieldSetBool(dst, i, uv != 0)
+				} else if core.IsSignedKind(k) {
+					fieldSetI64(dst, i, iv)
+				} else {
+					fieldSetU64(dst, i, uv)
+				}
+				pos = p2
+			}
+			if gotHas && fnum < 64 {
+				hasBits |= u64(1) << u64(fnum)
+			}
+			break
+		}
+
+		if !matched {
+			// Unknown field OR proto2 extension -> skip & preserve verbatim in `_extBuf`!
+			p2, okSk := SkipField(src, p1, wt, 0)
+			if !okSk {
+				return ErrParse
+			}
+			if gotExt && gotExtLen {
+				_ = appendRawExtBytes[T](dst, extIdx, extLenIdx, src[fieldStart:p2])
+			}
+			pos = p2
+		}
+	}
+
+	if gotHas {
+		fieldSetU64(dst, hasIdx, hasBits)
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Proto2 Extensions API (over preserved `_extBuf` wire storage)
+
+func copyExtBuf[T any](msg const *T, extIdx usize, extLenIdx usize, out []byte) usize {
+	elen := usize(fieldGetU64(msg, extLenIdx))
+	if elen > len(out) {
+		elen = len(out)
+	}
+	for i := usize(0); i < elen; i++ {
+		out[i] = byte(fieldGetElemU64(msg, extIdx, i))
+	}
+	return elen
+}
+
+func stripExtField[T any](msg *T, extIdx usize, extLenIdx usize, targetNum u32) {
+	var oldBuf [512]byte
+	oldLen := copyExtBuf[T](msg, extIdx, extLenIdx, oldBuf[:])
+	var newBuf [512]byte
+	newLen := usize(0)
+	pos := usize(0)
+	for step := usize(0); step < oldLen+1; step++ {
+		if pos >= oldLen {
+			break
+		}
+		st := pos
+		fnum, wt, p1, ok := ConsumeTag(oldBuf[:oldLen], pos)
+		if !ok {
+			break
+		}
+		p2, ok2 := SkipField(oldBuf[:oldLen], p1, wt, 0)
+		if !ok2 {
+			break
+		}
+		if fnum != targetNum {
+			for k := st; k < p2; k++ {
+				if newLen < len(newBuf) {
+					newBuf[newLen] = oldBuf[k]
+					newLen++
+				}
+			}
+		}
+		pos = p2
+	}
+	for i := usize(0); i < newLen; i++ {
+		fieldSetElemU64(msg, extIdx, i, u64(newBuf[i]))
+	}
+	fieldSetU64(msg, extLenIdx, u64(newLen))
+}
+
+func HasExt[T any](msg const *T, ext ExtDesc) bool {
+	_, _, extIdx, gotExt, extLenIdx, gotExtLen := findSpecialFields[T](msg)
+	if !gotExt || !gotExtLen || ext.FieldNum == 0 {
+		return false
+	}
+	var buf [512]byte
+	blen := copyExtBuf[T](msg, extIdx, extLenIdx, buf[:])
+	pos := usize(0)
+	for step := usize(0); step < blen+1; step++ {
+		if pos >= blen {
+			break
+		}
+		fnum, wt, p1, ok := ConsumeTag(buf[:blen], pos)
+		if !ok {
+			break
+		}
+		if fnum == ext.FieldNum {
+			return true
+		}
+		p2, ok2 := SkipField(buf[:blen], p1, wt, 0)
+		if !ok2 {
+			break
+		}
+		pos = p2
+	}
+	return false
+}
+
+func SetExtU64[T any](msg *T, ext ExtDesc, val u64) error {
+	_, _, extIdx, gotExt, extLenIdx, gotExtLen := findSpecialFields[T](msg)
+	if !gotExt || !gotExtLen || ext.FieldNum == 0 {
+		return ErrIO
+	}
+	stripExtField[T](msg, extIdx, extLenIdx, ext.FieldNum)
+	var tmp [32]byte
+	n, ok := encodeScalar(tmp[:], 0, ext.FieldNum, ext.WireCodec, core.KindU64, val, i64(val))
+	if !ok || !appendRawExtBytes[T](msg, extIdx, extLenIdx, tmp[:n]) {
+		return ErrArenaFull
+	}
+	return nil
+}
+
+func SetExtI64[T any](msg *T, ext ExtDesc, val i64) error {
+	_, _, extIdx, gotExt, extLenIdx, gotExtLen := findSpecialFields[T](msg)
+	if !gotExt || !gotExtLen || ext.FieldNum == 0 {
+		return ErrIO
+	}
+	stripExtField[T](msg, extIdx, extLenIdx, ext.FieldNum)
+	var tmp [32]byte
+	n, ok := encodeScalar(tmp[:], 0, ext.FieldNum, ext.WireCodec, core.KindI64, u64(val), val)
+	if !ok || !appendRawExtBytes[T](msg, extIdx, extLenIdx, tmp[:n]) {
+		return ErrArenaFull
+	}
+	return nil
+}
+
+func SetExtBytes[T any](msg *T, ext ExtDesc, val const []byte) error {
+	_, _, extIdx, gotExt, extLenIdx, gotExtLen := findSpecialFields[T](msg)
+	if !gotExt || !gotExtLen || ext.FieldNum == 0 {
+		return ErrIO
+	}
+	stripExtField[T](msg, extIdx, extLenIdx, ext.FieldNum)
+	var tmp [512]byte
+	n, ok := AppendBytesField(tmp[:], 0, ext.FieldNum, val)
+	if !ok || !appendRawExtBytes[T](msg, extIdx, extLenIdx, tmp[:n]) {
+		return ErrArenaFull
+	}
+	return nil
+}
+
+func GetExtU64[T any](msg const *T, ext ExtDesc) (u64, bool) {
+	_, _, extIdx, gotExt, extLenIdx, gotExtLen := findSpecialFields[T](msg)
+	if !gotExt || !gotExtLen || ext.FieldNum == 0 {
+		return 0, false
+	}
+	var buf [512]byte
+	blen := copyExtBuf[T](msg, extIdx, extLenIdx, buf[:])
+	pos := usize(0)
+	var found bool = false
+	var last u64 = 0
+	for step := usize(0); step < blen+1; step++ {
+		if pos >= blen {
+			break
+		}
+		fnum, wt, p1, ok := ConsumeTag(buf[:blen], pos)
+		if !ok {
+			break
+		}
+		if fnum == ext.FieldNum {
+			uv, _, p2, okS := decodeScalarVal(buf[:blen], p1, wt, ext.WireCodec, core.KindU64)
+			if !okS {
+				break
+			}
+			last = uv
+			found = true
+			pos = p2
+			continue
+		}
+		p2, ok2 := SkipField(buf[:blen], p1, wt, 0)
+		if !ok2 {
+			break
+		}
+		pos = p2
+	}
+	return last, found
+}
+
+func GetExtI64[T any](msg const *T, ext ExtDesc) (i64, bool) {
+	_, _, extIdx, gotExt, extLenIdx, gotExtLen := findSpecialFields[T](msg)
+	if !gotExt || !gotExtLen || ext.FieldNum == 0 {
+		return 0, false
+	}
+	var buf [512]byte
+	blen := copyExtBuf[T](msg, extIdx, extLenIdx, buf[:])
+	pos := usize(0)
+	var found bool = false
+	var last i64 = 0
+	for step := usize(0); step < blen+1; step++ {
+		if pos >= blen {
+			break
+		}
+		fnum, wt, p1, ok := ConsumeTag(buf[:blen], pos)
+		if !ok {
+			break
+		}
+		if fnum == ext.FieldNum {
+			_, iv, p2, okS := decodeScalarVal(buf[:blen], p1, wt, ext.WireCodec, core.KindI64)
+			if !okS {
+				break
+			}
+			last = iv
+			found = true
+			pos = p2
+			continue
+		}
+		p2, ok2 := SkipField(buf[:blen], p1, wt, 0)
+		if !ok2 {
+			break
+		}
+		pos = p2
+	}
+	return last, found
+}
+
+func GetExtBytes[T any](msg const *T, ext ExtDesc, out []byte) (usize, bool) {
+	_, _, extIdx, gotExt, extLenIdx, gotExtLen := findSpecialFields[T](msg)
+	if !gotExt || !gotExtLen || ext.FieldNum == 0 {
+		return 0, false
+	}
+	var buf [512]byte
+	blen := copyExtBuf[T](msg, extIdx, extLenIdx, buf[:])
+	pos := usize(0)
+	var found bool = false
+	var outLen usize = 0
+	for step := usize(0); step < blen+1; step++ {
+		if pos >= blen {
+			break
+		}
+		fnum, wt, p1, ok := ConsumeTag(buf[:blen], pos)
+		if !ok {
+			break
+		}
+		if fnum == ext.FieldNum && wt == WireBytes {
+			valB, p2, okB := ConsumeBytes(buf[:blen], p1)
+			if !okB {
+				break
+			}
+			n := len(valB)
+			if n > len(out) {
+				n = len(out)
+			}
+			for k := usize(0); k < n; k++ {
+				out[k] = valB[k]
+			}
+			outLen = n
+			found = true
+			pos = p2
+			continue
+		}
+		p2, ok2 := SkipField(buf[:blen], p1, wt, 0)
+		if !ok2 {
+			break
+		}
+		pos = p2
+	}
+	return outLen, found
+}

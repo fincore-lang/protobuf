@@ -1,0 +1,209 @@
+// Layer-2 total (!Div), zero-allocation Protocol Buffers binary wire encoder/decoder.
+// Shared identically by proto2, proto3, and Protobuf Editions.
+package protobuf
+
+const (
+	WireVarint     u8 = 0
+	WireFixed64    u8 = 1
+	WireBytes      u8 = 2
+	WireStartGroup u8 = 3
+	WireEndGroup   u8 = 4
+	WireFixed32    u8 = 5
+
+	MaxWireDepth u32 = 32
+)
+
+// Codec tags used inside `pb:"<num>,<codec>,..."` struct tags and ExtDesc.
+const (
+	CodecVarint  u8 = 0 // int32, int64, uint32, uint64, bool, enum
+	CodecZigZag  u8 = 1 // sint32, sint64
+	CodecFixed32 u8 = 2 // fixed32, sfixed32, float
+	CodecFixed64 u8 = 3 // fixed64, sfixed64, double
+	CodecBytes   u8 = 4 // string, bytes, embedded message
+)
+
+func ZigZagEncode32(v i32) u32 {
+	return u32((v << 1) ^ (v >> 31))
+}
+
+func ZigZagDecode32(u u32) i32 {
+	return i32((u >> 1) ^ (0 - (u & 1)))
+}
+
+func ZigZagEncode64(v i64) u64 {
+	return u64((v << 1) ^ (v >> 63))
+}
+
+func ZigZagDecode64(u u64) i64 {
+	return i64((u >> 1) ^ (0 - (u & 1)))
+}
+
+func AppendVarint(dst []byte, pos usize, v u64) (usize, bool) {
+	x := v
+	for step := usize(0); step < 10; step++ {
+		if pos >= len(dst) {
+			return pos, false
+		}
+		b := byte(x & 0x7F)
+		x >>= 7
+		if x != 0 {
+			dst[pos] = b | 0x80
+			pos++
+		} else {
+			dst[pos] = b
+			pos++
+			return pos, true
+		}
+	}
+	return pos, false
+}
+
+func ConsumeVarint(src const []byte, pos usize) (u64, usize, bool) {
+	var out u64 = 0
+	var shift u64 = 0
+	p := pos
+	for step := usize(0); step < 10; step++ {
+		if p >= len(src) {
+			return 0, p, false
+		}
+		b := src[p]
+		p++
+		out |= u64(b&0x7F) << shift
+		if (b & 0x80) == 0 {
+			return out, p, true
+		}
+		shift += 7
+	}
+	return 0, p, false
+}
+
+func AppendTag(dst []byte, pos usize, fieldNum u32, wireType u8) (usize, bool) {
+	return AppendVarint(dst, pos, (u64(fieldNum)<<3)|u64(wireType&7))
+}
+
+func ConsumeTag(src const []byte, pos usize) (u32, u8, usize, bool) {
+	v, next, ok := ConsumeVarint(src, pos)
+	if !ok {
+		return 0, 0, next, false
+	}
+	fnum := u32(v >> 3)
+	if fnum == 0 {
+		return 0, 0, next, false
+	}
+	return fnum, u8(v & 7), next, true
+}
+
+func AppendFixed32(dst []byte, pos usize, v u32) (usize, bool) {
+	if pos+4 > len(dst) {
+		return pos, false
+	}
+	dst[pos] = byte(v & 0xFF)
+	dst[pos+1] = byte((v >> 8) & 0xFF)
+	dst[pos+2] = byte((v >> 16) & 0xFF)
+	dst[pos+3] = byte((v >> 24) & 0xFF)
+	return pos + 4, true
+}
+
+func ConsumeFixed32(src const []byte, pos usize) (u32, usize, bool) {
+	if pos+4 > len(src) {
+		return 0, pos, false
+	}
+	v := u32(src[pos]) | (u32(src[pos+1]) << 8) | (u32(src[pos+2]) << 16) | (u32(src[pos+3]) << 24)
+	return v, pos + 4, true
+}
+
+func AppendFixed64(dst []byte, pos usize, v u64) (usize, bool) {
+	if pos+8 > len(dst) {
+		return pos, false
+	}
+	for i := usize(0); i < 8; i++ {
+		dst[pos+i] = byte((v >> (u64(i) * 8)) & 0xFF)
+	}
+	return pos + 8, true
+}
+
+func ConsumeFixed64(src const []byte, pos usize) (u64, usize, bool) {
+	if pos+8 > len(src) {
+		return 0, pos, false
+	}
+	var v u64 = 0
+	for i := usize(0); i < 8; i++ {
+		v |= u64(src[pos+i]) << (u64(i) * 8)
+	}
+	return v, pos + 8, true
+}
+
+func AppendBytesField(dst []byte, pos usize, fieldNum u32, payload const []byte) (usize, bool) {
+	p1, ok1 := AppendTag(dst, pos, fieldNum, WireBytes)
+	if !ok1 {
+		return p1, false
+	}
+	p2, ok2 := AppendVarint(dst, p1, u64(len(payload)))
+	if !ok2 || p2+len(payload) > len(dst) {
+		return p2, false
+	}
+	for i := usize(0); i < len(payload); i++ {
+		dst[p2+i] = payload[i]
+	}
+	return p2 + len(payload), true
+}
+
+func ConsumeBytes(src const []byte, pos usize) (const []byte, usize, bool) {
+	ln, p1, ok := ConsumeVarint(src, pos)
+	if !ok || p1+usize(ln) > len(src) {
+		return src[:0], p1, false
+	}
+	return src[p1 : p1+usize(ln)], p1 + usize(ln), true
+}
+
+// SkipField skips one wire value of `wireType`, strictly bounded by `MaxWireDepth` (Layer-2 total).
+func SkipField(src const []byte, pos usize, wireType u8, depth u32) (usize, bool) decreases(MaxWireDepth - depth) {
+	if depth >= MaxWireDepth {
+		return pos, false
+	}
+	if wireType == WireVarint {
+		_, np, ok := ConsumeVarint(src, pos)
+		return np, ok
+	}
+	if wireType == WireFixed64 {
+		if pos+8 > len(src) {
+			return pos, false
+		}
+		return pos + 8, true
+	}
+	if wireType == WireFixed32 {
+		if pos+4 > len(src) {
+			return pos, false
+		}
+		return pos + 4, true
+	}
+	if wireType == WireBytes {
+		ln, p1, ok := ConsumeVarint(src, pos)
+		if !ok || p1+usize(ln) > len(src) {
+			return p1, false
+		}
+		return p1 + usize(ln), true
+	}
+	if wireType == WireStartGroup {
+		p := pos
+		for step := usize(0); step < len(src); step++ {
+			if p >= len(src) {
+				return p, false
+			}
+			_, wt, p1, ok := ConsumeTag(src, p)
+			if !ok {
+				return p1, false
+			}
+			if wt == WireEndGroup {
+				return p1, true
+			}
+			p2, ok2 := SkipField(src, p1, wt, depth+1)
+			if !ok2 {
+				return p2, false
+			}
+			p = p2
+		}
+		return p, false
+	}
+	return pos, false
+}

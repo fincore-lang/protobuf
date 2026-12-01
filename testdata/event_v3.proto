@@ -1,0 +1,9 @@
+syntax = "proto3";
+
+message Event {
+  uint64 seq = 1;
+  string topic = 2;
+  sint32 offset = 3;
+  optional bool retry = 4;
+  repeated int64 values = 5;
+}

@@ -1,0 +1,397 @@
+// Comptime `.proto` (proto2 + extensions + proto3) schema parser and Layer-1
+// type synthesizer:
+//   const schema = embed("api.proto")
+//   type Order = El(protobuf.Message(schema, "Order"))
+//   const ExtTrace = protobuf.Extension(schema, "Order", "trace_id")
+//
+// Zero external `protoc`, zero generated `.pb.fc` files, 100% static type safety!
+package protobuf
+
+// ExtDesc describes a proto2 extension field (typically computed at comptime via `Extension(...)`).
+type ExtDesc struct {
+	FieldNum  u32
+	WireCodec u8
+}
+
+type ctTok struct {
+	Lo   usize
+	Hi   usize
+	Next usize
+}
+
+func ctIsSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+func ctIsIdent(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
+}
+
+func ctSkipWS(s string, pos usize) usize {
+	n := len(s)
+	p := pos
+	for step := usize(0); step < n; step++ {
+		if p >= n {
+			break
+		}
+		if ctIsSpace(s[p]) {
+			p++
+			continue
+		}
+		if s[p] == '/' && p+1 < n && s[p+1] == '/' {
+			p += 2
+			for s2 := usize(0); s2 < n; s2++ {
+				if p < n && s[p] != '\n' {
+					p++
+				} else {
+					break
+				}
+			}
+			continue
+		}
+		break
+	}
+	return p
+}
+
+func ctNextTok(s string, pos usize) ctTok {
+	p := ctSkipWS(s, pos)
+	n := len(s)
+	if p >= n {
+		return ctTok{Lo: p, Hi: p, Next: p}
+	}
+	if s[p] == '"' {
+		st := p
+		p++
+		for step := usize(0); step < n; step++ {
+			if p < n && s[p] != '"' {
+				p++
+			} else {
+				break
+			}
+		}
+		if p < n && s[p] == '"' {
+			p++
+		}
+		return ctTok{Lo: st, Hi: p, Next: p}
+	}
+	if ctIsIdent(s[p]) {
+		st := p
+		for step := usize(0); step < n; step++ {
+			if p < n && ctIsIdent(s[p]) {
+				p++
+			} else {
+				break
+			}
+		}
+		return ctTok{Lo: st, Hi: p, Next: p}
+	}
+	return ctTok{Lo: p, Hi: p + 1, Next: p + 1}
+}
+
+func ctStrEq(s string, lo usize, hi usize, lit string) bool {
+	if hi-lo != len(lit) {
+		return false
+	}
+	for i := usize(0); i < len(lit); i++ {
+		if s[lo+i] != lit[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func ctParseU32(s string, lo usize, hi usize) u32 {
+	var v u32 = 0
+	for i := lo; i < hi; i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			v = v*10 + u32(c-'0')
+		}
+	}
+	return v
+}
+
+func ctProtoTypeCode(s string, lo usize, hi usize) Code 0 {
+	if ctStrEq(s, lo, hi, "bool") {
+		return CodeBool()
+	}
+	if ctStrEq(s, lo, hi, "int32") || ctStrEq(s, lo, hi, "sint32") || ctStrEq(s, lo, hi, "sfixed32") {
+		return CodeI32()
+	}
+	if ctStrEq(s, lo, hi, "int64") || ctStrEq(s, lo, hi, "sint64") || ctStrEq(s, lo, hi, "sfixed64") {
+		return CodeI64()
+	}
+	if ctStrEq(s, lo, hi, "uint32") || ctStrEq(s, lo, hi, "fixed32") {
+		return CodeU32()
+	}
+	if ctStrEq(s, lo, hi, "uint64") || ctStrEq(s, lo, hi, "fixed64") {
+		return CodeU64()
+	}
+	if ctStrEq(s, lo, hi, "float") {
+		return CodeF32()
+	}
+	if ctStrEq(s, lo, hi, "double") {
+		return CodeF64()
+	}
+	if ctStrEq(s, lo, hi, "string") || ctStrEq(s, lo, hi, "bytes") {
+		return CodeArray(128, CodeU8())
+	}
+	return CodeU64()
+}
+
+func ctProtoCodecKind(s string, lo usize, hi usize) u8 {
+	if ctStrEq(s, lo, hi, "sint32") || ctStrEq(s, lo, hi, "sint64") {
+		return CodecZigZag
+	}
+	if ctStrEq(s, lo, hi, "fixed32") || ctStrEq(s, lo, hi, "sfixed32") || ctStrEq(s, lo, hi, "float") {
+		return CodecFixed32
+	}
+	if ctStrEq(s, lo, hi, "fixed64") || ctStrEq(s, lo, hi, "sfixed64") || ctStrEq(s, lo, hi, "double") {
+		return CodecFixed64
+	}
+	if ctStrEq(s, lo, hi, "string") || ctStrEq(s, lo, hi, "bytes") {
+		return CodecBytes
+	}
+	return CodecVarint
+}
+
+func ctCodecName(c u8) string {
+	if c == CodecZigZag {
+		return "sint"
+	}
+	if c == CodecFixed32 {
+		return "fixed32"
+	}
+	if c == CodecFixed64 {
+		return "fixed64"
+	}
+	if c == CodecBytes {
+		return "bytes"
+	}
+	return "varint"
+}
+
+// Message parses `protoSrc` (proto2 or proto3) at compile time and synthesizes a
+// complete tagged FinCore struct type for `msgName` (used via `type M = El(pb.Message(src, "M"))`).
+// Automatically includes presence bitmask `_hasBits` and `_extBuf`/`_extLen` for unknown
+// fields and proto2 extensions.
+comptime func Message(protoSrc string, msgName string) Code 0 {
+	st := CodeStruct()
+	n := len(protoSrc)
+	p := usize(0)
+	isProto2 := true
+
+	for step := usize(0); step < n; step++ {
+		if p >= n {
+			break
+		}
+		tok := ctNextTok(protoSrc, p)
+		p = tok.Next
+		if tok.Lo == tok.Hi {
+			break
+		}
+		if ctStrEq(protoSrc, tok.Lo, tok.Hi, "syntax") {
+			eq := ctNextTok(protoSrc, p)
+			stTok := ctNextTok(protoSrc, eq.Next)
+			p = stTok.Next
+			if ctStrEq(protoSrc, stTok.Lo, stTok.Hi, "\"proto3\"") {
+				isProto2 = false
+			}
+			continue
+		}
+		if ctStrEq(protoSrc, tok.Lo, tok.Hi, "message") {
+			nameTok := ctNextTok(protoSrc, p)
+			p = nameTok.Next
+			braceTok := ctNextTok(protoSrc, p)
+			p = braceTok.Next
+			if !ctStrEq(protoSrc, braceTok.Lo, braceTok.Hi, "{") {
+				continue
+			}
+			if !ctStrEq(protoSrc, nameTok.Lo, nameTok.Hi, msgName) {
+				depth := u32(1)
+				for sk := usize(0); sk < n; sk++ {
+					if p >= n || depth == 0 {
+						break
+					}
+					bt := ctNextTok(protoSrc, p)
+					p = bt.Next
+					if ctStrEq(protoSrc, bt.Lo, bt.Hi, "{") {
+						depth++
+					} else if ctStrEq(protoSrc, bt.Lo, bt.Hi, "}") {
+						depth--
+					}
+				}
+				continue
+			}
+
+			for fstep := usize(0); fstep < n; fstep++ {
+				if p >= n {
+					break
+				}
+				t0 := ctNextTok(protoSrc, p)
+				p = t0.Next
+				if t0.Lo == t0.Hi || ctStrEq(protoSrc, t0.Lo, t0.Hi, "}") {
+					break
+				}
+				if ctStrEq(protoSrc, t0.Lo, t0.Hi, "extensions") || ctStrEq(protoSrc, t0.Lo, t0.Hi, "reserved") || ctStrEq(protoSrc, t0.Lo, t0.Hi, "option") {
+					for sk := usize(0); sk < n; sk++ {
+						if p >= n {
+							break
+						}
+						st2 := ctNextTok(protoSrc, p)
+						p = st2.Next
+						if ctStrEq(protoSrc, st2.Lo, st2.Hi, ";") {
+							break
+						}
+					}
+					continue
+				}
+
+				explicitPresence := isProto2
+				isRepeated := false
+				tyTok := t0
+
+				if ctStrEq(protoSrc, t0.Lo, t0.Hi, "optional") {
+					explicitPresence = true
+					tyTok = ctNextTok(protoSrc, p)
+					p = tyTok.Next
+				} else if ctStrEq(protoSrc, t0.Lo, t0.Hi, "required") {
+					explicitPresence = true
+					tyTok = ctNextTok(protoSrc, p)
+					p = tyTok.Next
+				} else if ctStrEq(protoSrc, t0.Lo, t0.Hi, "repeated") {
+					isRepeated = true
+					tyTok = ctNextTok(protoSrc, p)
+					p = tyTok.Next
+				}
+
+				fnTok := ctNextTok(protoSrc, p)
+				p = fnTok.Next
+				eqTok := ctNextTok(protoSrc, p)
+				p = eqTok.Next
+				numTok := ctNextTok(protoSrc, p)
+				p = numTok.Next
+				fnum := ctParseU32(protoSrc, numTok.Lo, numTok.Hi)
+
+				for sk := usize(0); sk < n; sk++ {
+					if p >= n {
+						break
+					}
+					st3 := ctNextTok(protoSrc, p)
+					p = st3.Next
+					if ctStrEq(protoSrc, st3.Lo, st3.Hi, ";") {
+						break
+					}
+				}
+
+				fcode := ctProtoTypeCode(protoSrc, tyTok.Lo, tyTok.Hi)
+				codecKind := ctProtoCodecKind(protoSrc, tyTok.Lo, tyTok.Hi)
+				var tagBuf [64]byte
+				var tn usize = 0
+				if isRepeated {
+					fcode = CodeArray(16, fcode)
+					tn = formatTo(tagBuf[:], "pb:\"%d,%s,rep\"", fnum, ctCodecName(codecKind))
+				} else if explicitPresence {
+					tn = formatTo(tagBuf[:], "pb:\"%d,%s,opt\"", fnum, ctCodecName(codecKind))
+				} else {
+					tn = formatTo(tagBuf[:], "pb:\"%d,%s\"", fnum, ctCodecName(codecKind))
+				}
+				fnameStr := protoSrc[fnTok.Lo:fnTok.Hi]
+				st = CodeStructAdd(st, CodeFieldTagged(fnameStr, fcode, bytesToStr(tagBuf[:tn])))
+				if isRepeated {
+					var cntName [64]byte
+					cn := formatTo(cntName[:], "%s_len", fnameStr)
+					var cntTag [32]byte
+					ctn := formatTo(cntTag[:], "pb:\"_len:%d\"", fnum)
+					st = CodeStructAdd(st, CodeFieldTagged(bytesToStr(cntName[:cn]), CodeUsize(), bytesToStr(cntTag[:ctn])))
+				}
+			}
+			break
+		}
+	}
+
+	st = CodeStructAdd(st, CodeFieldTagged("_hasBits", CodeU64(), "pb:\"_has\""))
+	st = CodeStructAdd(st, CodeFieldTagged("_extBuf", CodeArray(512, CodeU8()), "pb:\"_ext\""))
+	st = CodeStructAdd(st, CodeFieldTagged("_extLen", CodeUsize(), "pb:\"_extlen\""))
+	return st
+}
+
+// Extension parses a proto2 `extend <targetMsg> { optional <type> <extName> = <num>; }`
+// declaration from `protoSrc` at compile time and returns its typed `ExtDesc`.
+comptime func Extension(protoSrc string, targetMsg string, extName string) ExtDesc {
+	n := len(protoSrc)
+	p := usize(0)
+	for step := usize(0); step < n; step++ {
+		if p >= n {
+			break
+		}
+		tok := ctNextTok(protoSrc, p)
+		p = tok.Next
+		if tok.Lo == tok.Hi {
+			break
+		}
+		if ctStrEq(protoSrc, tok.Lo, tok.Hi, "extend") {
+			mTok := ctNextTok(protoSrc, p)
+			p = mTok.Next
+			bTok := ctNextTok(protoSrc, p)
+			p = bTok.Next
+			if !ctStrEq(protoSrc, bTok.Lo, bTok.Hi, "{") {
+				continue
+			}
+			if !ctStrEq(protoSrc, mTok.Lo, mTok.Hi, targetMsg) {
+				depth := u32(1)
+				for sk := usize(0); sk < n; sk++ {
+					if p >= n || depth == 0 {
+						break
+					}
+					bt := ctNextTok(protoSrc, p)
+					p = bt.Next
+					if ctStrEq(protoSrc, bt.Lo, bt.Hi, "{") {
+						depth++
+					} else if ctStrEq(protoSrc, bt.Lo, bt.Hi, "}") {
+						depth--
+					}
+				}
+				continue
+			}
+			for fstep := usize(0); fstep < n; fstep++ {
+				if p >= n {
+					break
+				}
+				t0 := ctNextTok(protoSrc, p)
+				p = t0.Next
+				if t0.Lo == t0.Hi || ctStrEq(protoSrc, t0.Lo, t0.Hi, "}") {
+					break
+				}
+				tyTok := t0
+				if ctStrEq(protoSrc, t0.Lo, t0.Hi, "optional") || ctStrEq(protoSrc, t0.Lo, t0.Hi, "repeated") || ctStrEq(protoSrc, t0.Lo, t0.Hi, "required") {
+					tyTok = ctNextTok(protoSrc, p)
+					p = tyTok.Next
+				}
+				fnTok := ctNextTok(protoSrc, p)
+				p = fnTok.Next
+				eqTok := ctNextTok(protoSrc, p)
+				p = eqTok.Next
+				numTok := ctNextTok(protoSrc, p)
+				p = numTok.Next
+				fnum := ctParseU32(protoSrc, numTok.Lo, numTok.Hi)
+				for sk := usize(0); sk < n; sk++ {
+					if p >= n {
+						break
+					}
+					st2 := ctNextTok(protoSrc, p)
+					p = st2.Next
+					if ctStrEq(protoSrc, st2.Lo, st2.Hi, ";") {
+						break
+					}
+				}
+				if ctStrEq(protoSrc, fnTok.Lo, fnTok.Hi, extName) {
+					ck := ctProtoCodecKind(protoSrc, tyTok.Lo, tyTok.Hi)
+					return ExtDesc{FieldNum: fnum, WireCodec: ck}
+				}
+			}
+		}
+	}
+	return ExtDesc{FieldNum: 0, WireCodec: CodecVarint}
+}
