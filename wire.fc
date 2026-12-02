@@ -2,6 +2,25 @@
 // Shared identically by proto2, proto3, and Protobuf Editions.
 package protobuf pure
 
+// WireType is the 3-bit Protobuf wire format tag (0..5).
+type WireType enum u8 {
+	Varint     = 0
+	Fixed64    = 1
+	Bytes      = 2
+	StartGroup = 3
+	EndGroup   = 4
+	Fixed32    = 5
+}
+
+// CodecKind is the field encoding strategy used inside `pb:"<num>,<codec>,..."` tags.
+type CodecKind enum u8 {
+	Varint  = 0 // int32, int64, uint32, uint64, bool, enum
+	ZigZag  = 1 // sint32, sint64
+	Fixed32 = 2 // fixed32, sfixed32, float
+	Fixed64 = 3 // fixed64, sfixed64, double
+	Bytes   = 4 // string, bytes, embedded message
+}
+
 const (
 	WireVarint     u8 = 0
 	WireFixed64    u8 = 1
@@ -40,7 +59,7 @@ func ZigZagDecode64(u u64) i64 {
 
 func AppendVarint(dst []byte, pos usize, v u64) (usize, bool) {
 	x := v
-	for step := usize(0); step < 10; step++ {
+	for range 10 {
 		if pos >= len(dst) {
 			return pos, false
 		}
@@ -62,7 +81,7 @@ func ConsumeVarint(src const []byte, pos usize) (u64, usize, bool) {
 	var out u64 = 0
 	var shift u64 = 0
 	p := pos
-	for step := usize(0); step < 10; step++ {
+	for range 10 {
 		if p >= len(src) {
 			return 0, p, false
 		}
