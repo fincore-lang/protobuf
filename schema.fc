@@ -181,6 +181,7 @@ comptime func Message(protoSrc string, msgName string) Code 0 {
 	n := len(protoSrc)
 	p := usize(0)
 	isProto2 := true
+	foundMsg := false
 
 	for step := usize(0); step < n; step++ {
 		if p >= n {
@@ -225,6 +226,7 @@ comptime func Message(protoSrc string, msgName string) Code 0 {
 				continue
 			}
 
+			foundMsg = true
 			for fstep := usize(0); fstep < n; fstep++ {
 				if p >= n {
 					break
@@ -311,6 +313,9 @@ comptime func Message(protoSrc string, msgName string) Code 0 {
 		}
 	}
 
+	if !foundMsg {
+		compileError("protobuf: message not found in .proto schema")
+	}
 	st = CodeStructAdd(st, CodeFieldTagged("_hasBits", CodeU64(), "pb:\"_has\""))
 	st = CodeStructAdd(st, CodeFieldTagged("_extBuf", CodeArray(512, CodeU8()), "pb:\"_ext\""))
 	st = CodeStructAdd(st, CodeFieldTagged("_extLen", CodeUsize(), "pb:\"_extlen\""))
@@ -393,5 +398,6 @@ comptime func Extension(protoSrc string, targetMsg string, extName string) ExtDe
 			}
 		}
 	}
+	compileError("protobuf: extension not found in .proto schema")
 	return ExtDesc{FieldNum: 0, WireCodec: CodecVarint}
 }
