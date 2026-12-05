@@ -25,7 +25,7 @@ func TestProto2ComptimeSynthesisAndExtensions(t *testing.T) {
 
 	var orig OrderV2
 	orig.id = 1001
-	copy(orig.symbol[:], strView("BTC-EUR"))
+	copy(orig.symbol[:], const []byte("BTC-EUR"))
 	orig.delta = -450
 	orig.crc = 0xDEADBEEF
 	orig.active = false
@@ -36,7 +36,7 @@ func TestProto2ComptimeSynthesisAndExtensions(t *testing.T) {
 	orig.tags_len = 3
 
 	// Attach proto2 extensions (fields 100, 101, 102)
-	t.Assert(SetExtBytes[OrderV2](&orig, ExtTraceID, strView("tr-9f8e7d")) == nil, "SetExtBytes trace_id")
+	t.Assert(SetExtBytes[OrderV2](&orig, ExtTraceID, const []byte("tr-9f8e7d")) == nil, "SetExtBytes trace_id")
 	t.Assert(SetExtI64[OrderV2](&orig, ExtPriority, -12) == nil, "SetExtI64 priority")
 	t.Assert(SetExtU64[OrderV2](&orig, ExtShardKey, 0x1122334455667788) == nil, "SetExtU64 shard_key")
 
@@ -72,7 +72,7 @@ func TestProto2ComptimeSynthesisAndExtensions(t *testing.T) {
 func TestProto3ComptimeSynthesisAndPackedDecode(t *testing.T) {
 	var ev EventV3
 	ev.seq = 777
-	copy(ev.topic[:], strView("orders.created"))
+	copy(ev.topic[:], const []byte("orders.created"))
 	ev.offset = -33
 	ev.retry = true
 	ev.values[0] = -10
@@ -122,7 +122,7 @@ type CommentedNote = El(Message(commentedProto, "Note"))
 func TestBlockCommentsAndEscapedStringsInSchema(t *testing.T) {
 	var orig CommentedNote
 	orig.id = 55
-	copy(orig.title[:], strView("hello"))
+	copy(orig.title[:], const []byte("hello"))
 
 	var wire [128]byte
 	n, err := Encode[CommentedNote](&orig, wire[:])

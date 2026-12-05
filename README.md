@@ -24,7 +24,7 @@ const ExtTraceID = pb.Extension(orderProto, "Order", "trace_id")
 func roundTrip() error {
 	var o Order
 	o.id = 1001
-	pb.SetExtBytes[Order](&o, ExtTraceID, strView("tr-9f8e7d"))?
+	pb.SetExtBytes[Order](&o, ExtTraceID, const []byte("tr-9f8e7d"))?
 
 	var buf [512]byte
 	n := pb.Encode[Order](&o, buf[:])?
