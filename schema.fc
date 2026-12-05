@@ -300,13 +300,13 @@ comptime func Message(protoSrc string, msgName string) Code 0 {
 					tn = formatTo(tagBuf[:], "pb:\"%d,%s\"", fnum, ctCodecName(codecKind))
 				}
 				fnameStr := protoSrc[fnTok.Lo:fnTok.Hi]
-				st = CodeStructAdd(st, CodeFieldTagged(fnameStr, fcode, bytesToStr(tagBuf[:tn])))
+				st = CodeStructAdd(st, CodeFieldTagged(fnameStr, fcode, string(tagBuf[:tn])))
 				if isRepeated {
 					var cntName [64]byte
 					cn := formatTo(cntName[:], "%s_len", fnameStr)
 					var cntTag [32]byte
 					ctn := formatTo(cntTag[:], "pb:\"_len:%d\"", fnum)
-					st = CodeStructAdd(st, CodeFieldTagged(bytesToStr(cntName[:cn]), CodeUsize(), bytesToStr(cntTag[:ctn])))
+					st = CodeStructAdd(st, CodeFieldTagged(string(cntName[:cn]), CodeUsize(), string(cntTag[:ctn])))
 				}
 			}
 			break

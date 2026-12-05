@@ -25,7 +25,7 @@ func TestProto2ComptimeSynthesisAndExtensions(t *testing.T) {
 
 	var orig OrderV2
 	orig.id = 1001
-	copy(orig.symbol[:], strBytes("BTC-EUR"))
+	copy(orig.symbol[:], strView("BTC-EUR"))
 	orig.delta = -450
 	orig.crc = 0xDEADBEEF
 	orig.active = false
@@ -72,7 +72,7 @@ func TestProto2ComptimeSynthesisAndExtensions(t *testing.T) {
 func TestProto3ComptimeSynthesisAndPackedDecode(t *testing.T) {
 	var ev EventV3
 	ev.seq = 777
-	copy(ev.topic[:], strBytes("orders.created"))
+	copy(ev.topic[:], strView("orders.created"))
 	ev.offset = -33
 	ev.retry = true
 	ev.values[0] = -10
@@ -122,7 +122,7 @@ type CommentedNote = El(Message(commentedProto, "Note"))
 func TestBlockCommentsAndEscapedStringsInSchema(t *testing.T) {
 	var orig CommentedNote
 	orig.id = 55
-	copy(orig.title[:], strBytes("hello"))
+	copy(orig.title[:], strView("hello"))
 
 	var wire [128]byte
 	n, err := Encode[CommentedNote](&orig, wire[:])
